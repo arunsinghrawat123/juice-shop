@@ -1,0 +1,101 @@
+name: SBOM Generation & Vulnerability Scan (Syft + Grype)
+
+on:
+  push:
+    branches: [ "master" ]
+  pull_request:
+    branches: [ "develop" ]
+  workflow_dispatch:        # allow manual runs from the Actions tab
+
+permissions:
+  contents: write           # needed by sbom-action to attach SBOM to releases / dependency graph
+  security-events: write    # needed to upload SARIF to the Security tab
+  actions: read
+
+env:
+  SBOM_FILE: sbom.cyclonedx.json      # SBOM output file (JSON)
+  GRYPE_REPORT: grype-report.json     # Vulnerability report (JSON)
+
+jobs:
+  sbom-and-scan:
+    name: Generate SBOM & Scan
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. Get the source code
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ---------------------------------------------------------------
+      # OPTIONAL: scan a Docker image instead of the source directory.
+      # Uncomment this step, then in the Syft step replace `path: .`
+      # with `image: myapp:${{ github.sha }}`
+      # ---------------------------------------------------------------
+      # - name: Build Docker image
+      #   run: docker build -t myapp:${{ github.sha }} .
+
+      # 2. Generate SBOM with Syft (JSON)
+      - name: Generate SBOM with Syft
+        uses: anchore/sbom-action@v0
+        with:
+          path: .                              # directory to catalog
+          format: cyclonedx-json               # or: spdx-json / syft-json
+          output-file: ${{ env.SBOM_FILE }}
+          upload-artifact: false               # we upload it ourselves below
+
+      # 3. Scan the SBOM with Grype -> JSON report
+      - name: Scan SBOM with Grype (JSON)
+        id: grype-json
+        uses: anchore/scan-action@v7
+        with:
+          sbom: ${{ env.SBOM_FILE }}
+          output-format: json
+          output-file: ${{ env.GRYPE_REPORT }}
+          fail-build: false                    # don't fail here; we gate in a later step
+
+      # 4. Scan again with SARIF output for the GitHub Security tab
+      - name: Scan SBOM with Grype (SARIF)
+        id: grype-sarif
+        uses: anchore/scan-action@v7
+        with:
+          sbom: ${{ env.SBOM_FILE }}
+          output-format: sarif
+          fail-build: false
+
+      - name: Upload SARIF to GitHub Security tab
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: ${{ steps.grype-sarif.outputs.sarif }}
+
+      # 5. Save SBOM + report as downloadable build artifacts
+      - name: Upload SBOM and Grype report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-and-vulnerability-report
+          path: |
+            ${{ env.SBOM_FILE }}
+            ${{ env.GRYPE_REPORT }}
+          retention-days: 30
+
+      # 6. Print a quick summary in the job log / summary page
+      - name: Vulnerability summary
+        if: always()
+        run: |
+          echo "## Grype Vulnerability Summary" >> $GITHUB_STEP_SUMMARY
+          echo "| Severity | Count |" >> $GITHUB_STEP_SUMMARY
+          echo "|----------|-------|" >> $GITHUB_STEP_SUMMARY
+          for sev in Critical High Medium Low Negligible Unknown; do
+            count=$(jq "[.matches[] | select(.vulnerability.severity==\"$sev\")] | length" ${{ env.GRYPE_REPORT }})
+            echo "| $sev | $count |" >> $GITHUB_STEP_SUMMARY
+          done
+
+      # 7. Security gate: fail the pipeline on High/Critical findings
+      - name: Fail on High or Critical vulnerabilities
+        uses: anchore/scan-action@v7
+        with:
+          sbom: ${{ env.SBOM_FILE }}
+          fail-build: true
+          severity-cutoff: high               # negligible | low | medium | high | critical
+          output-format: table
